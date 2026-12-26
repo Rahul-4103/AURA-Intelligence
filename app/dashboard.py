@@ -1,4 +1,5 @@
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -11,6 +12,7 @@ from app.ingestion.file_loader import load_file
 from app.profiling.profiler import profile_data
 from app.validation.validator import validate_data
 from app.utils.helpers import sanitize_data
+from app.ml_engine.pipeline import train_and_evaluate, generate_predictions
 
 
 st.set_page_config(
@@ -177,6 +179,219 @@ def display_validation(validation):
         st.success("No validation issues or warnings found.")
 
 
+def display_ml_analysis(data, dataset_id):
+
+    st.subheader("Machine Learning Analysis")
+
+    st.write(
+        "Train a regression model using your uploaded business dataset "
+        "and generate predictions."
+    )
+
+    numeric_columns = [
+        column
+        for column in data.columns
+        if pd.api.types.is_numeric_dtype(data[column])
+    ]
+
+    if len(numeric_columns) < 2:
+        st.warning(
+            "At least two numerical columns are required: "
+            "one target and one feature."
+        )
+        return
+
+    target_column = st.selectbox(
+        "Select Target Column",
+        options=numeric_columns,
+        help="Choose the numerical column you want the model to predict."
+    )
+
+    feature_columns = [
+        column
+        for column in data.columns
+        if column != target_column
+    ]
+
+    non_numeric_features = [
+        column
+        for column in feature_columns
+        if not pd.api.types.is_numeric_dtype(data[column])
+    ]
+
+    if non_numeric_features:
+        st.warning(
+            "The current ML pipeline requires every feature to be numerical. "
+            f"These columns are not supported yet: {non_numeric_features}"
+        )
+        return
+
+    if data[target_column].isna().any():
+        st.warning(
+            "The selected target column contains missing values. "
+            "Clean the target column before training."
+        )
+        return
+
+    if data[feature_columns].isna().any().any():
+        st.warning(
+            "Feature columns contain missing values. "
+            "Clean the dataset before training."
+        )
+        return
+
+    if len(data) < 10:
+        st.warning(
+            "Please upload at least 10 records for this demo model."
+        )
+        return
+
+    st.caption(
+        f"Target: {target_column} | "
+        f"Features: {len(feature_columns)} | "
+        f"Records: {len(data)}"
+    )
+
+    if st.button(
+        "Train Regression Model",
+        type="primary",
+        use_container_width=True
+    ):
+
+        try:
+
+            with st.spinner("Training regression model..."):
+
+                result = train_and_evaluate(
+                    data=data,
+                    target_column=target_column,
+                    test_size=0.2,
+                    random_state=42
+                )
+
+            st.session_state["aura_ml_result"] = result
+            st.session_state["aura_ml_dataset_id"] = dataset_id
+            st.session_state["aura_ml_target"] = target_column
+
+            st.success("Model training completed successfully.")
+
+        except Exception as error:
+            st.error(f"Model training failed: {error}")
+            return
+
+    trained_result = st.session_state.get("aura_ml_result")
+
+    saved_dataset_id = st.session_state.get("aura_ml_dataset_id")
+    saved_target = st.session_state.get("aura_ml_target")
+
+    if (
+        trained_result is None
+        or saved_dataset_id != dataset_id
+        or saved_target != target_column
+    ):
+        st.info("Train the model to view performance and generate predictions.")
+        return
+
+    evaluation = trained_result["evaluation"]
+
+    st.divider()
+    st.subheader("Model Performance")
+
+    metric1, metric2, metric3, metric4 = st.columns(4)
+
+    metric1.metric(
+        "MAE",
+        f"{evaluation['mae']:.4f}"
+    )
+
+    metric2.metric(
+        "MSE",
+        f"{evaluation['mse']:.4f}"
+    )
+
+    metric3.metric(
+        "RMSE",
+        f"{evaluation['rmse']:.4f}"
+    )
+
+    metric4.metric(
+        "R² Score",
+        f"{evaluation['r2_score']:.4f}"
+    )
+
+    st.caption(
+        "Metrics are calculated on the held-out test dataset. "
+        "A higher R² generally indicates a better fit; lower error "
+        "metrics generally indicate better predictions."
+    )
+
+    st.divider()
+    st.subheader("Feature Coefficients")
+
+    coefficients = trained_result["trained_model"]["coefficients"]
+
+    coefficient_data = pd.DataFrame({
+        "Feature": feature_columns,
+        "Coefficient": coefficients
+    })
+
+    st.dataframe(
+        coefficient_data,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.divider()
+    st.subheader("Generate New Predictions")
+
+    st.write(
+        "Enter values for each feature to estimate the target value."
+    )
+
+    trained_model = trained_result["trained_model"]
+
+    with st.form("aura_prediction_form"):
+
+        input_values = {}
+
+        for feature in trained_model["feature_names"]:
+
+            default_value = float(data[feature].median())
+
+            input_values[feature] = st.number_input(
+                f"{feature}",
+                value=default_value,
+                key=f"prediction_{feature}"
+            )
+
+        predict_button = st.form_submit_button(
+            "Generate Prediction",
+            use_container_width=True
+        )
+
+    if predict_button:
+
+        try:
+
+            prediction_data = pd.DataFrame(
+                [input_values],
+                columns=trained_model["feature_names"]
+            )
+
+            predictions = generate_predictions(
+                trained_model=trained_model,
+                new_data=prediction_data
+            )
+
+            st.success(
+                f"Predicted {target_column}: "
+                f"{predictions[0]:,.2f}"
+            )
+
+        except Exception as error:
+            st.error(f"Prediction failed: {error}")
+
+
 def main():
 
     st.title("AURA Intelligence")
@@ -203,6 +418,7 @@ def main():
             - Statistical summaries
             - Potential numerical outliers
             - Data validation issues
+            - Numerical regression and predictions
             """
         )
 
@@ -218,7 +434,14 @@ def main():
 
         st.sidebar.success("Dataset uploaded successfully.")
 
-        data = None
+        dataset_id = hashlib.sha256(
+            uploaded_file.getvalue()
+        ).hexdigest()
+
+        if st.session_state.get("aura_ml_dataset_id") != dataset_id:
+            st.session_state["aura_ml_result"] = None
+            st.session_state["aura_ml_dataset_id"] = dataset_id
+            st.session_state["aura_ml_target"] = None
 
         with st.spinner("Analysing your business dataset..."):
 
@@ -228,11 +451,12 @@ def main():
 
         st.success("Dataset analysis completed.")
 
-        tab1, tab2, tab3, tab4 = st.tabs([
+        tab1, tab2, tab3, tab4, tab5 = st.tabs([
             "Overview",
             "Data Quality",
             "Statistics",
-            "Validation"
+            "Validation",
+            "ML Prediction"
         ])
 
         with tab1:
@@ -246,6 +470,9 @@ def main():
 
         with tab4:
             display_validation(validation)
+
+        with tab5:
+            display_ml_analysis(data, dataset_id)
 
         st.divider()
 
